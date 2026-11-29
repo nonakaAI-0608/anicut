@@ -67,6 +67,8 @@ class MediaInfo:
     nb_audio: int
     nb_subs: int
     b_delay: int = 0        # has_b_frames（表示順と復号順のずれ。切り出し終端の補正に使う）
+    color_space: str = ''   # bt709 など（連番画像出力の色変換に使う）
+    pix_fmt: str = ''
 
 
 def _ratio(s: str) -> float:
@@ -103,6 +105,8 @@ def probe(path: str, ffprobe: str) -> MediaInfo:
         nb_audio=sum(1 for s in streams if s.get('codec_type') == 'audio'),
         nb_subs=sum(1 for s in streams if s.get('codec_type') == 'subtitle'),
         b_delay=int(v.get('has_b_frames') or 0),
+        color_space=v.get('color_space') or '',
+        pix_fmt=v.get('pix_fmt') or '',
     )
 
 
@@ -430,6 +434,61 @@ def export_copy(src: str, plan: ExportPlan, out_path: str, ffmpeg: str, info: Me
             raise RuntimeError('ffmpeg による切り出しに失敗しました:\n'
                                + r.stderr.decode('utf-8', 'replace')[-1500:]
                                + '\n---\n' + r2.stderr.decode('utf-8', 'replace')[-1500:])
+
+
+# ---------------------------------------------------------------- image sequence
+
+IMAGE_FORMATS = {'png': 'PNG（可逆圧縮）', 'bmp': 'BMP（無圧縮）'}
+
+
+def export_images(src: str, start: float, nframes: int, out_dir: str, prefix: str, fmt: str,
+                  start_number: int, ffmpeg: str, info: MediaInfo, progress=None,
+                  cancel: threading.Event | None = None) -> int:
+    """start のフレームから nframes 枚を連番画像（png/bmp）で書き出す。キーフレームに関係なくフレーム単位で正確。
+
+    ファイル名は {prefix}{番号:06d}.{fmt}（番号は start_number から）。書き出した枚数を返す。
+    """
+    fd = 1.0 / max(info.fps, 1.0)
+    # 色変換: 色空間の指定が無い HD 映像は BT.709 とみなす（ffmpeg 既定の BT.601 だと色がずれる）
+    cm = ':in_color_matrix=bt709' if not info.color_space and info.height >= 720 else ''
+    vf = f'scale=flags=accurate_rnd+full_chroma_int+bicubic{cm},format=' + ('rgb24' if fmt == 'png' else 'bgr24')
+    pattern = os.path.join(out_dir, prefix.replace('%', '%%') + '%06d.' + fmt)
+    args = [ffmpeg, '-hide_banner', '-nostdin', '-loglevel', 'error', '-y']
+    if start > 0.0005:
+        # 入力側 -ss（再エンコード時はフレーム単位で正確）。開始フレームを確実に含めるため 1/4 フレーム手前
+        args += ['-ss', f'{max(0.0, start - 0.25 * fd):.6f}']
+    args += ['-i', src, '-map', '0:v:0', '-an', '-sn', '-dn', '-vf', vf, '-fps_mode', 'passthrough',
+             '-frames:v', str(max(1, nframes)), '-start_number', str(start_number),
+             '-progress', 'pipe:1', '-nostats']
+    if fmt == 'png':
+        args += ['-c:v', 'png', '-compression_level', '3', '-pred', 'mixed']
+    else:
+        args += ['-c:v', 'bmp']
+    args += ['-f', 'image2', pattern]
+    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                            creationflags=CREATE_NO_WINDOW)
+    err: list[bytes] = []
+    th = threading.Thread(target=lambda: err.extend(proc.stderr), daemon=True)
+    th.start()
+    done = 0
+    try:
+        for line in proc.stdout:
+            if cancel is not None and cancel.is_set():
+                proc.kill()
+                raise Cancelled()
+            if line.startswith(b'frame='):
+                try:
+                    done = int(line[6:].strip())
+                except ValueError:
+                    pass
+                if progress:
+                    progress(done, nframes)
+    finally:
+        proc.wait()
+        th.join(timeout=5)
+    if proc.returncode:
+        raise RuntimeError('連番画像の書き出しに失敗しました:\n' + b''.join(err).decode('utf-8', 'replace')[-1500:])
+    return done
 
 
 # ---------------------------------------------------------------- formatting

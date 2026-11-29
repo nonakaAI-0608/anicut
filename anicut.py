@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import os
 import re
 import sys
@@ -29,6 +30,7 @@ from PySide6.QtGui import (QColor, QFont, QIcon, QImage, QKeySequence, QPainter,
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer  # noqa: E402
 from PySide6.QtMultimediaWidgets import QVideoWidget  # noqa: E402
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QHBoxLayout,  # noqa: E402
+                               QDialog, QDialogButtonBox, QFormLayout, QLineEdit, QRadioButton, QButtonGroup,
                                QLabel, QListView, QListWidget, QListWidgetItem, QMainWindow, QMenu,
                                QMessageBox, QProgressBar, QPushButton, QSlider, QSpinBox, QSplitter, QStackedWidget,
                                QStyle, QToolButton, QVBoxLayout, QWidget, QAbstractItemView, QSizePolicy)
@@ -142,6 +144,121 @@ class ExportWorker(QThread):
         self.finished_all.emit(ok, errs)
 
 
+class ImageSeqWorker(QThread):
+    progress = Signal(int, int)          # 書き出し済み枚数, 全枚数
+    finished_seq = Signal(int, str, str)  # 枚数, 出力フォルダ, エラー
+
+    def __init__(self, src, start, nframes, out_dir, prefix, fmt, start_number, ffmpeg, info):
+        super().__init__()
+        self.args = (src, start, nframes, out_dir, prefix, fmt, start_number, ffmpeg, info)
+        self.out_dir = out_dir
+        self.cancel_ev = threading.Event()
+
+    def run(self):
+        try:
+            n = E.export_images(*self.args, progress=self.progress.emit, cancel=self.cancel_ev)
+            self.finished_seq.emit(n, self.out_dir, '')
+        except E.Cancelled:
+            self.finished_seq.emit(-1, self.out_dir, '')
+        except Exception as ex:  # noqa: BLE001
+            self.finished_seq.emit(0, self.out_dir, str(ex))
+
+
+class ImageSeqDialog(QDialog):
+    """連番画像出力の設定（形式・保存先・フォルダ名・番号の付け方）"""
+
+    def __init__(self, parent, a, b, nframes, first_frame, stem, label, base_dir, settings, info):
+        super().__init__(parent)
+        self.setWindowTitle('連番画像で出力')
+        self.settings = settings
+        self.nframes, self.info = nframes, info
+        lay = QVBoxLayout(self)
+        head = QLabel(f'範囲: {E.fmt_tc(a)} → {E.fmt_tc(b)}   （{nframes} フレーム / {b - a:.3f} 秒）\n'
+                      f'開始フレーム F {first_frame} から、キーフレームに関係なく1フレームずつ正確に書き出します。')
+        head.setStyleSheet('padding-bottom:6px;')
+        lay.addWidget(head)
+        form = QFormLayout()
+        self.cmb_fmt = QComboBox()
+        for k, v in E.IMAGE_FORMATS.items():
+            self.cmb_fmt.addItem(v, k)
+        i = self.cmb_fmt.findData(settings.value('seq_format', 'png'))
+        self.cmb_fmt.setCurrentIndex(max(0, i))
+        form.addRow('形式', self.cmb_fmt)
+        dl = QHBoxLayout()
+        self.ed_dir = QLineEdit(base_dir)
+        bt = QPushButton('参照…')
+        bt.clicked.connect(self.browse)
+        dl.addWidget(self.ed_dir, 1)
+        dl.addWidget(bt)
+        form.addRow('保存先', dl)
+        self.ed_sub = QLineEdit(f'{stem}_{label + "_" if label else ""}{E.fmt_tc_file(a)}')
+        self.ed_sub.setToolTip('保存先の中にこの名前のフォルダを作ってそこへ書き出します（空欄なら保存先に直接）')
+        form.addRow('フォルダ名', self.ed_sub)
+        self.ed_prefix = QLineEdit(settings.value('seq_prefix', '') or '')
+        self.ed_prefix.setPlaceholderText('（なし）')
+        form.addRow('ファイル名の頭', self.ed_prefix)
+        nl = QHBoxLayout()
+        self.rb_src = QRadioButton(f'元動画のフレーム番号（{first_frame:06d}〜）')
+        self.rb_one = QRadioButton('1 から（000001〜）')
+        g = QButtonGroup(self)
+        g.addButton(self.rb_src)
+        g.addButton(self.rb_one)
+        (self.rb_one if settings.value('seq_from_one', 'false') in (True, 'true') else self.rb_src).setChecked(True)
+        nl.addWidget(self.rb_src)
+        nl.addWidget(self.rb_one)
+        nl.addStretch(1)
+        form.addRow('番号', nl)
+        lay.addLayout(form)
+        self.lbl_est = QLabel('')
+        self.lbl_est.setStyleSheet('color:#999;')
+        lay.addWidget(self.lbl_est)
+        self.cmb_fmt.currentIndexChanged.connect(self.update_est)
+        self.update_est()
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Ok).setText('書き出す')
+        bb.button(QDialogButtonBox.Cancel).setText('キャンセル')
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+        self.resize(620, self.sizeHint().height())
+
+    def browse(self):
+        d = QFileDialog.getExistingDirectory(self, '連番画像の保存先', self.ed_dir.text())
+        if d:
+            self.ed_dir.setText(d)
+
+    def update_est(self):
+        px = max(1, self.info.width * self.info.height)
+        per = px * 3 * (0.22 if self.fmt() == 'png' else 1.0)     # PNG はアニメで BMP の 2 割程度
+        mb = per * self.nframes / 1e6
+        self.lbl_est.setText(f'解像度 {self.info.width}x{self.info.height}・{self.nframes} 枚 → '
+                             f'{"約 " if self.fmt() == "png" else ""}{mb:,.0f} MB'
+                             + ('（目安）' if self.fmt() == 'png' else ''))
+
+    def fmt(self):
+        return self.cmb_fmt.currentData()
+
+    def out_dir(self):
+        sub = self.ed_sub.text().strip()
+        sub = re.sub(r'[\\/:*?"<>|]', '_', sub)
+        return os.path.join(self.ed_dir.text().strip(), sub) if sub else self.ed_dir.text().strip()
+
+    def prefix(self):
+        return re.sub(r'[\\/:*?"<>|]', '_', self.ed_prefix.text())
+
+    def from_one(self):
+        return self.rb_one.isChecked()
+
+    def accept(self):
+        if not self.ed_dir.text().strip() or not os.path.isdir(self.ed_dir.text().strip()):
+            QMessageBox.warning(self, '保存先', '保存先のフォルダが見つかりません。')
+            return
+        self.settings.setValue('seq_format', self.fmt())
+        self.settings.setValue('seq_prefix', self.ed_prefix.text())
+        self.settings.setValue('seq_from_one', self.from_one())
+        super().accept()
+
+
 class ThumbSignals(QObject):
     ready = Signal(int, int, bytes)   # generation, frame index, jpeg
 
@@ -193,38 +310,147 @@ class KfTask(QRunnable):
 # ====================================================================== timeline
 
 class Timeline(QWidget):
+    """シークバー。Ctrl+ホイールで拡大縮小（マウス位置中心）、拡大中はホイール/ドラッグ(右)で左右に移動。"""
     seek = Signal(float)
+    view_changed = Signal()
+
+    MARGIN = 6
+    RULER = 14      # 上部の目盛り領域
+    OVERVIEW = 5    # 下部の全体表示（拡大中の表示位置）
 
     def __init__(self):
         super().__init__()
-        self.setMinimumHeight(34)
+        self.setMinimumHeight(50)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.duration = 0.0
+        self.fps = 24.0
         self.cuts: list[float] = []
         self.pos = 0.0
         self.rin = None
         self.rout = None
         self.current_cut = -1
+        self.v0 = 0.0          # 表示範囲（秒）
+        self.v1 = 0.0
         self.setMouseTracking(True)
         self._drag = False
+        self._pan = None       # 右ドラッグでの移動 (開始x, 開始v0)
+
+    # ---- 表示範囲
+    def set_duration(self, d, fps=None):
+        self.duration = max(0.0, d)
+        if fps:
+            self.fps = fps
+        self.v0, self.v1 = 0.0, self.duration
+        self.view_changed.emit()
+        self.update()
+
+    def zoomed(self):
+        return self.duration > 0 and (self.v1 - self.v0) < self.duration - 1e-6
+
+    def zoom_factor(self):
+        return self.duration / (self.v1 - self.v0) if self.duration > 0 and self.v1 > self.v0 else 1.0
+
+    def min_span(self):
+        return min(self.duration, 12.0 / max(self.fps, 1.0))   # 最大拡大で約12フレーム分
+
+    def set_view(self, a, b):
+        if self.duration <= 0:
+            return
+        span = min(max(b - a, self.min_span()), self.duration)
+        a = min(max(a, 0.0), self.duration - span)
+        self.v0, self.v1 = a, a + span
+        self.view_changed.emit()
+        self.update()
+
+    def zoom(self, factor, center=None):
+        """factor > 1 で拡大。center（秒）を画面上の同じ位置に保つ。"""
+        if self.duration <= 0:
+            return
+        if center is None:
+            center = self.pos if self.v0 <= self.pos <= self.v1 else (self.v0 + self.v1) / 2
+        span = self.v1 - self.v0
+        new = min(max(span / factor, self.min_span()), self.duration)
+        frac = (center - self.v0) / span if span > 0 else 0.5
+        self.set_view(center - new * frac, center - new * frac + new)
+
+    def fit(self, a, b, pad=0.08):
+        if b <= a:
+            return
+        m = (b - a) * pad
+        self.set_view(a - m, b + m)
+
+    def reset_view(self):
+        self.set_view(0.0, self.duration)
+
+    def ensure_visible(self, t):
+        """再生位置が表示範囲から出たらページ送り"""
+        if not self.zoomed() or self.v0 <= t <= self.v1:
+            return
+        span = self.v1 - self.v0
+        self.set_view(t - span * 0.1, t - span * 0.1 + span)
+
+    # ---- 座標変換
+    def _w(self):
+        return max(1, self.width() - 2 * self.MARGIN)
 
     def x_of(self, t):
-        w = self.width() - 12
-        return 6 + (t / self.duration * w if self.duration > 0 else 0)
+        span = self.v1 - self.v0
+        return self.MARGIN + ((t - self.v0) / span * self._w() if span > 0 else 0)
 
     def t_of(self, x):
-        w = self.width() - 12
-        return min(max((x - 6) / w, 0.0), 1.0) * self.duration if w > 0 else 0.0
+        span = self.v1 - self.v0
+        r = min(max((x - self.MARGIN) / self._w(), 0.0), 1.0)
+        return self.v0 + r * span if span > 0 else 0.0
+
+    # ---- 描画
+    def _tick_step(self):
+        span = self.v1 - self.v0
+        px_per_s = self._w() / span if span > 0 else 1
+        fd = 1.0 / max(self.fps, 1.0)
+        for st in (fd, 2 * fd, 6 * fd, 12 * fd, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800):
+            if st * px_per_s >= 95:
+                return st
+        return 3600
 
     def paintEvent(self, _):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, False)
         h = self.height()
+        W = self.width()
         p.fillRect(self.rect(), QColor('#1e1f22'))
-        bar = QRectF(6, 8, self.width() - 12, h - 16)
+        top = self.RULER
+        bot = h - self.OVERVIEW - 3
+        bar = QRectF(self.MARGIN, top, W - 2 * self.MARGIN, bot - top)
         p.fillRect(bar, QColor('#2b2d31'))
-        if self.duration <= 0:
+        if self.duration <= 0 or self.v1 <= self.v0:
             return
+        p.setClipRect(QRectF(0, 0, W, bot + 1))
+        span = self.v1 - self.v0
+        fd = 1.0 / max(self.fps, 1.0)
+        px_per_frame = self._w() / span * fd
+        # 目盛り
+        f = QFont(self.font())
+        f.setPointSizeF(7.5)
+        p.setFont(f)
+        st = self._tick_step()
+        t = math.floor(self.v0 / st) * st
+        while t <= self.v1 + st:
+            x = self.x_of(t)
+            if self.MARGIN - 1 <= x <= W - self.MARGIN + 1:
+                p.setPen(QPen(QColor('#5a5e66'), 1))
+                p.drawLine(QPointF(x, top - 4), QPointF(x, top))
+                p.setPen(QColor('#9aa0a6'))
+                label = E.fmt_tc(t) if st < 1 else E.fmt_tc(t, ms=False)
+                p.drawText(QPointF(x + 2, top - 3), label)
+            t += st
+        # 拡大時はフレーム境界の細い目盛り
+        if px_per_frame >= 5:
+            p.setPen(QPen(QColor('#3a3d43'), 1))
+            k = math.floor(self.v0 / fd)
+            while k * fd <= self.v1:
+                x = int(self.x_of(k * fd))
+                p.drawLine(x, int(bot - 5), x, int(bot))
+                k += 1
         # 現在カット
         if 0 <= self.current_cut < len(self.cuts):
             a = self.cuts[self.current_cut]
@@ -233,34 +459,123 @@ class Timeline(QWidget):
                        QColor(61, 139, 253, 60))
         # In/Out
         if self.rin is not None and self.rout is not None and self.rout > self.rin:
-            r = QRectF(self.x_of(self.rin), 3, max(2.0, self.x_of(self.rout) - self.x_of(self.rin)), h - 6)
+            r = QRectF(self.x_of(self.rin), top - 2, max(2.0, self.x_of(self.rout) - self.x_of(self.rin)),
+                       bot - top + 4)
             p.fillRect(r, QColor(255, 196, 0, 70))
             p.setPen(QPen(QColor('#ffc400'), 2))
-            p.drawLine(QPointF(r.left(), 2), QPointF(r.left(), h - 2))
-            p.drawLine(QPointF(r.right(), 2), QPointF(r.right(), h - 2))
+            p.drawLine(QPointF(r.left(), top - 3), QPointF(r.left(), bot + 1))
+            p.drawLine(QPointF(r.right(), top - 3), QPointF(r.right(), bot + 1))
         # カット線
         p.setPen(QPen(QColor('#8a8f98'), 1))
-        for t in self.cuts:
+        lo = bisect_right(self.cuts, self.v0) - 1
+        for t in self.cuts[max(0, lo):]:
+            if t > self.v1:
+                break
             x = int(self.x_of(t))
             p.drawLine(x, int(bar.top()), x, int(bar.bottom()))
-        # 再生位置
+        # 再生位置（拡大時はそのフレームの幅を塗る）
         x = self.x_of(self.pos)
+        if px_per_frame >= 4:
+            p.fillRect(QRectF(x, bar.top(), px_per_frame, bar.height()), QColor(255, 82, 82, 70))
         p.setPen(QPen(QColor('#ff5252'), 2))
-        p.drawLine(QPointF(x, 0), QPointF(x, h))
+        p.drawLine(QPointF(x, 0), QPointF(x, bot + 1))
+        # 全体表示（どこを拡大しているか）
+        p.setClipping(False)
+        oy = h - self.OVERVIEW - 1
+        ob = QRectF(self.MARGIN, oy, W - 2 * self.MARGIN, self.OVERVIEW)
+        p.fillRect(ob, QColor('#2b2d31'))
+        if self.zoomed():
+            ww = ob.width()
+            p.fillRect(QRectF(ob.left() + self.v0 / self.duration * ww, oy,
+                              max(3.0, (self.v1 - self.v0) / self.duration * ww), self.OVERVIEW),
+                       QColor('#3d8bfd'))
+        if self.rin is not None and self.rout is not None and self.rout > self.rin:
+            ww = ob.width()
+            p.fillRect(QRectF(ob.left() + self.rin / self.duration * ww, oy,
+                              max(1.0, (self.rout - self.rin) / self.duration * ww), 2), QColor('#ffc400'))
+        p.setPen(QPen(QColor('#ff5252'), 1))
+        px = ob.left() + self.pos / self.duration * ob.width()
+        p.drawLine(QPointF(px, oy), QPointF(px, oy + self.OVERVIEW))
+
+    # ---- 操作
+    def _in_overview(self, y):
+        return y >= self.height() - self.OVERVIEW - 3
+
+    def _overview_jump(self, x):
+        """全体表示バーのクリック/ドラッグで表示範囲を移動"""
+        r = min(max((x - self.MARGIN) / self._w(), 0.0), 1.0)
+        span = self.v1 - self.v0
+        c = r * self.duration
+        self.set_view(c - span / 2, c + span / 2)
 
     def mousePressEvent(self, ev):
-        if ev.button() == Qt.LeftButton and self.duration > 0:
+        if self.duration <= 0:
+            return
+        x, y = ev.position().x(), ev.position().y()
+        if ev.button() == Qt.LeftButton:
+            if self.zoomed() and self._in_overview(y):
+                self._pan = ('ov', 0, 0)
+                self._overview_jump(x)
+                return
             self._drag = True
-            self.seek.emit(self.t_of(ev.position().x()))
+            self.seek.emit(self.t_of(x))
+        elif ev.button() in (Qt.RightButton, Qt.MiddleButton) and self.zoomed():
+            self._pan = ('drag', x, self.v0)
+            self.setCursor(Qt.ClosedHandCursor)
 
     def mouseMoveEvent(self, ev):
+        x = ev.position().x()
         if self.duration > 0:
-            self.setToolTip(E.fmt_tc(self.t_of(ev.position().x())))
+            self.setToolTip(E.fmt_tc(self.t_of(x)))
+        if self._pan is not None:
+            if self._pan[0] == 'ov':
+                self._overview_jump(x)
+            else:
+                _, x0, v0 = self._pan
+                span = self.v1 - self.v0
+                dt = (x - x0) / self._w() * span
+                self.set_view(v0 - dt, v0 - dt + span)
+            return
         if self._drag:
-            self.seek.emit(self.t_of(ev.position().x()))
+            # 拡大中に端までドラッグしたら表示範囲もずらす
+            if self.zoomed():
+                span = self.v1 - self.v0
+                if x < self.MARGIN:
+                    self.set_view(self.v0 - span * 0.05, self.v1 - span * 0.05)
+                elif x > self.width() - self.MARGIN:
+                    self.set_view(self.v0 + span * 0.05, self.v1 + span * 0.05)
+            self.seek.emit(self.t_of(x))
 
     def mouseReleaseEvent(self, ev):
         self._drag = False
+        if self._pan is not None:
+            self._pan = None
+            self.unsetCursor()
+
+    def mouseDoubleClickEvent(self, ev):
+        # 右ダブルクリックで全体表示に戻す
+        if ev.button() == Qt.RightButton:
+            self.reset_view()
+        else:
+            self.mousePressEvent(ev)
+
+    def wheelEvent(self, ev):
+        if self.duration <= 0:
+            return
+        d = ev.angleDelta().y() or ev.angleDelta().x()
+        if not d:
+            return
+        steps = d / 120.0
+        if ev.modifiers() & Qt.ControlModifier:
+            self.zoom(1.25 ** steps, self.t_of(ev.position().x()))
+            ev.accept()
+        elif self.zoomed():
+            span = self.v1 - self.v0
+            dt = -steps * span * 0.12
+            self.set_view(self.v0 + dt, self.v1 + dt)
+            ev.accept()
+        else:
+            ev.ignore()
 
 
 # ====================================================================== cut list
@@ -328,6 +643,9 @@ class MainWindow(QMainWindow):
         self.kf_sig.ready.connect(self.on_keyframes)
         self.player_path: str | None = None
         self.pending_pos: int | None = None   # 読み込み完了後に適用するシーク位置(ms)
+        self.stop_at: float | None = None     # ダブルクリック再生: このフレーム（カットの最終フレーム）で一時停止
+        self.stop_timer = QTimer(self, interval=5)
+        self.stop_timer.timeout.connect(self.check_stop_at)
         self.export_worker: ExportWorker | None = None
         self.cur_cut = -1
         self.pool = QThreadPool(self)
@@ -468,7 +786,14 @@ class MainWindow(QMainWindow):
         ll.addWidget(self.list_stack, 1)
         self.cb_follow = QCheckBox('再生位置に一覧を追従')
         self.cb_follow.setChecked(True)
-        ll.addWidget(self.cb_follow)
+        self.cb_stop_end = QCheckBox('ダブルクリック再生はカットの終わりで一時停止')
+        self.cb_stop_end.setChecked(True)
+        fl = QHBoxLayout()
+        fl.setContentsMargins(4, 0, 4, 2)
+        fl.addWidget(self.cb_follow)
+        fl.addWidget(self.cb_stop_end)
+        fl.addStretch(1)
+        ll.addLayout(fl)
 
         # 右：プレーヤー
         right = QWidget()
@@ -507,6 +832,19 @@ class MainWindow(QMainWindow):
         self.lbl_time.setTextInteractionFlags(Qt.TextSelectableByMouse)
         ctl.addSpacing(8)
         ctl.addWidget(self.lbl_time, 1)
+        lz = QLabel('拡大')
+        lz.setStyleSheet('color:#999;')
+        ctl.addWidget(lz)
+        tbtn(None, 'タイムラインを縮小 (Ctrl+-  /  Ctrl+ホイール)', lambda: self.timeline.zoom(1 / 2), text='－')
+        tbtn(None, 'タイムラインを拡大 (Ctrl+=  /  Ctrl+ホイール)', lambda: self.timeline.zoom(2), text='＋')
+        tbtn(None, '選択範囲（In/Out。未設定なら現在のカット）に合わせて拡大 (Ctrl+R)', self.zoom_to_range, text='範囲')
+        tbtn(None, '全体表示に戻す (Ctrl+0 / タイムラインを右ダブルクリック)', self.timeline.reset_view, text='全体')
+        self.lbl_zoom = QLabel('')
+        self.lbl_zoom.setMinimumWidth(44)
+        self.lbl_zoom.setStyleSheet('color:#999;')
+        ctl.addWidget(self.lbl_zoom)
+        self.timeline.view_changed.connect(self.on_view_changed)
+        ctl.addSpacing(8)
         self.vol = QSlider(Qt.Horizontal)
         self.vol.setRange(0, 100)
         self.vol.setFixedWidth(100)
@@ -536,6 +874,10 @@ class MainWindow(QMainWindow):
         rng.addWidget(b_clr)
         rng.addWidget(self.lbl_range, 1)
         rng.addWidget(b_add)
+        self.btn_export_seq = QPushButton(' 連番画像 (Ctrl+Shift+E)')
+        self.btn_export_seq.setToolTip('範囲を PNG / BMP の連番画像で書き出す（キーフレームに関係なくフレーム単位で正確）')
+        self.btn_export_seq.clicked.connect(self.export_range_images)
+        rng.addWidget(self.btn_export_seq)
         rng.addWidget(self.btn_export_range)
         rl.addLayout(rng)
 
@@ -592,6 +934,12 @@ class MainWindow(QMainWindow):
         sc(Qt.Key_O, self.set_out)
         sc(Qt.Key_C, self.add_cut_here)
         sc('Ctrl+E', self.export_range)
+        sc('Ctrl+Shift+E', self.export_range_images)
+        sc('Ctrl+=', lambda: self.timeline.zoom(2))
+        sc('Ctrl++', lambda: self.timeline.zoom(2))
+        sc('Ctrl+-', lambda: self.timeline.zoom(1 / 2))
+        sc('Ctrl+0', self.timeline.reset_view)
+        sc('Ctrl+R', self.zoom_to_range)
         sc('Ctrl+O', self.open_dialog)
         sc('Ctrl+S', self.save_project)
         sc('Ctrl+PgUp', lambda: self.step_episode(-1))
@@ -711,6 +1059,7 @@ class MainWindow(QMainWindow):
         self.btn_cancel.setEnabled(busy or exporting or bool(self.queue))
         self.btn_export_ts.setEnabled(bool(self.cuts))
         self.btn_export_range.setEnabled(has and self.ep.kfs is not None and not exporting)
+        self.btn_export_seq.setEnabled(has and not exporting)
         self.btn_proj_save.setEnabled(bool(self.episodes))
         n = len(self.episodes)
         i = self.episodes.index(self.ep) if self.ep in self.episodes else -1
@@ -925,7 +1274,7 @@ class MainWindow(QMainWindow):
         if ep is None:
             self.setWindowTitle('anicut')
             self.lbl_info.setText('')
-            self.timeline.duration = 0.0
+            self.timeline.set_duration(0.0)
             self.lbl_time.setText('--:--:--.---')
             self.show_unanalyzed()
             self.update_range_label()
@@ -942,7 +1291,8 @@ class MainWindow(QMainWindow):
         idx = self.episodes.index(ep)
         self.setWindowTitle(f'anicut - [{idx + 1}/{len(self.episodes)}] {ep.name}')
         self.update_info_label()
-        self.timeline.duration = ep.info.duration
+        self.stop_at = None
+        self.timeline.set_duration(ep.info.duration, ep.info.fps)
         if self.player_path != ep.path:
             self.player_path = ep.path
             self.pending_pos = ep.last_pos or None
@@ -1366,7 +1716,23 @@ class MainWindow(QMainWindow):
     def on_item_double(self, it):
         i = it.data(Qt.UserRole)
         self.seek_to(self.cut_times[i])
+        if self.cb_stop_end.isChecked() and i + 1 < len(self.cuts):
+            # カットの最終フレーム（次のカットの1つ前）で止める
+            self.stop_at = self.frame_time(self.cuts[i + 1] - 1)
+            self.stop_timer.start()
         self.player.play()
+
+    def check_stop_at(self):
+        if self.stop_at is None:
+            self.stop_timer.stop()
+            return
+        if self.player.playbackState() != QMediaPlayer.PlayingState or self.pending_pos is not None:
+            return
+        if self.player.position() / 1000.0 >= self.stop_at - 0.001:
+            t = self.stop_at
+            self.player.pause()
+            self.seek_to(t)      # 最終フレームぴったりに合わせる（stop_at も解除される）
+            self.statusBar().showMessage('カットの終わりで一時停止しました（Space で続きを再生）', 3000)
 
     def add_cut_here(self):
         if self.an is None:
@@ -1414,6 +1780,8 @@ class MainWindow(QMainWindow):
             a_saveN = m.addAction(f'選択した {len(idx)} カットを個別に保存（無劣化）…')
             a_saveR = m.addAction(f'カット #{idx[0] + 1}〜#{idx[-1] + 1} を1本にまとめて保存（無劣化）…')
         a_all = m.addAction(f'全 {len(self.cuts)} カットを個別に保存（無劣化）…')
+        a_seq = m.addAction(f'カット #{idx[0] + 1}' + (f'〜#{idx[-1] + 1}' if len(idx) > 1 else '')
+                            + ' を連番画像で出力（PNG/BMP）…')
         m.addSeparator()
         a_copy = m.addAction('タイムスタンプをコピー')
         a_range = m.addAction('選択カットを In/Out 範囲に設定')
@@ -1435,6 +1803,11 @@ class MainWindow(QMainWindow):
             self.export_span(a, b, label=f'cut{idx[0] + 1:03d}-{idx[-1] + 1:03d}')
         elif act == a_all:
             self.save_cuts(list(range(len(self.cuts))))
+        elif act == a_seq:
+            a, _ = self.cut_range(idx[0])
+            _, b = self.cut_range(idx[-1])
+            lab = f'cut{idx[0] + 1:03d}' + (f'-{idx[-1] + 1:03d}' if len(idx) > 1 else '')
+            self.export_images_dialog(a, b, lab)
         elif act == a_copy:
             lines = [f'{E.fmt_tc(self.cut_times[j])}\t#{j + 1}' for j in idx]
             QGuiApplication.clipboard().setText('\n'.join(lines))
@@ -1511,6 +1884,9 @@ class MainWindow(QMainWindow):
     def export_span(self, a, b, label=None):
         if not self.src or b <= a or not self.keyframes_ready_or_warn():
             return
+        plan = E.plan_export(a, b, self.kfs, self.info.fps, self.info.duration)
+        if plan.lead_frames > 0 and not self._ask_lead_or_images(plan, a, b, label):
+            return
         stem = Path(self.src).stem
         ext = self._out_ext()
         name = f'{stem}_{label + "_" if label else ""}{E.fmt_tc_file(a)}-{E.fmt_tc_file(b)}{ext}'
@@ -1519,10 +1895,23 @@ class MainWindow(QMainWindow):
         if not out:
             return
         self.settings.setValue('last_export_dir', os.path.dirname(out))
-        plan = E.plan_export(a, b, self.kfs, self.info.fps, self.info.duration)
-        if not self._confirm_lead([plan]):
-            return
         self.run_export([(plan, out)])
+
+    def _ask_lead_or_images(self, plan, a, b, label):
+        """開始がキーフレームでないとき。True=キーフレームから動画で出力 / False=中止または連番画像へ"""
+        box = QMessageBox(QMessageBox.Question, '無劣化出力の注意',
+                          f'開始位置 {E.fmt_tc(plan.start)} はキーフレームではありません。\n\n'
+                          f'無劣化（再エンコードなし）の動画では、直前のキーフレーム {E.fmt_tc(plan.actual_start)} から\n'
+                          f'出力されます（{plan.lead_frames} フレーム / {plan.start - plan.actual_start:.3f} 秒 前から）。\n\n'
+                          'ぴったりその1フレーム目から欲しい場合は、連番画像（PNG/BMP）で出力できます。', parent=self)
+        b_go = box.addButton('キーフレームから動画で出力', QMessageBox.AcceptRole)
+        b_seq = box.addButton('連番画像で出力…', QMessageBox.ActionRole)
+        box.addButton('キャンセル', QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() is b_seq:
+            self.export_images_dialog(a, b, label)
+            return False
+        return box.clickedButton() is b_go
 
     def export_range(self):
         if not self.src:
@@ -1625,6 +2014,7 @@ class MainWindow(QMainWindow):
     def seek_to(self, t):
         if self.info is None:
             return
+        self.stop_at = None
         t = min(max(t, 0.0), self.info.duration)
         # フレーム開始時刻ちょうどは丸め誤差で前フレームになり得るので +2ms
         ms = int(t * 1000) + 2
@@ -1640,6 +2030,7 @@ class MainWindow(QMainWindow):
     def toggle_play(self):
         if self.src is None:
             return
+        self.stop_at = None
         if self.player.playbackState() == QMediaPlayer.PlayingState:
             self.player.pause()
         else:
@@ -1690,6 +2081,7 @@ class MainWindow(QMainWindow):
             txt += f'   カット #{ci + 1}/{len(self.cuts)}（{t - a:.2f}/{b - a:.2f}s）'
         self.lbl_time.setText(txt)
         self.timeline.pos = t
+        self.timeline.ensure_visible(t)
         if ci != self.cur_cut:
             old = self.list.item(self.cur_cut) if self.cur_cut >= 0 else None
             if old is not None:
@@ -1702,6 +2094,91 @@ class MainWindow(QMainWindow):
                     self.list.scrollToItem(it, QAbstractItemView.EnsureVisible)
             self.timeline.current_cut = ci
         self.timeline.update()
+
+    # ------------------------------------------------------------------ image sequence
+    def frames_in(self, a, b):
+        """[a, b) に含まれる (先頭フレーム番号, フレーム数)"""
+        fa = self.frame_at(a)
+        if self.an is not None and self.an.times:
+            n = len(self.an.times)
+            fb = n if b >= self.info.duration - 0.5 / max(self.info.fps, 1.0) else self.frame_at(b)
+            return fa, max(1, min(fb, n) - fa)
+        return fa, max(1, int(round((b - a) * self.info.fps)))
+
+    def export_range_images(self):
+        if not self.src:
+            return
+        if self.rin is None or self.rout is None or self.rout <= self.rin:
+            QMessageBox.information(self, '範囲が未設定',
+                                    'In [I] / Out [O] で範囲を指定するか、カット一覧で出力したいカットを選択してください。')
+            return
+        self.export_images_dialog(self.rin, self.rout)
+
+    def export_images_dialog(self, a, b, label=None):
+        if not self.src or b <= a:
+            return
+        if self.export_worker and self.export_worker.isRunning():
+            QMessageBox.information(self, '出力中', '前の出力が終わるまでお待ちください。')
+            return
+        fa, n = self.frames_in(a, b)
+        dlg = ImageSeqDialog(self, a, b, n, fa, Path(self.src).stem, label, self._default_dir(), self.settings, self.info)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        out_dir, fmt = dlg.out_dir(), dlg.fmt()
+        start_number = 1 if dlg.from_one() else fa
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+        except OSError as ex:
+            QMessageBox.critical(self, 'エラー', f'フォルダを作成できません:\n{ex}')
+            return
+        exist = [f for f in os.listdir(out_dir) if f.lower().endswith('.' + fmt)]
+        if exist and QMessageBox.question(
+                self, '上書き確認', f'出力先に {fmt.upper()} が {len(exist)} 個あります。同じ名前のものは上書きされます。続けますか？'
+        ) != QMessageBox.Yes:
+            return
+        self.settings.setValue('last_export_dir', dlg.ed_dir.text().strip())
+        w = ImageSeqWorker(self.src, a, n, out_dir, dlg.prefix(), fmt, start_number, self.ffmpeg, self.info)
+        w.progress.connect(self.on_seq_progress)
+        w.finished_seq.connect(self.on_seq_done)
+        w.finished.connect(self._update_enabled)
+        self.export_worker = w
+        self.progress.setRange(0, n)
+        self.progress.setValue(0)
+        self.progress.setFormat(f'連番 0/{n}')
+        self.progress.show()
+        self.statusBar().showMessage(f'連番画像を書き出し中: {out_dir}')
+        w.start()
+        self._update_enabled()
+
+    def on_seq_progress(self, i, n):
+        self.progress.setRange(0, n)
+        self.progress.setValue(min(i, n))
+        self.progress.setFormat(f'連番 {i}/{n}')
+
+    def on_seq_done(self, n, out_dir, err):
+        self.progress.hide()
+        if err:
+            QMessageBox.warning(self, '出力エラー', err[:3000])
+            self.statusBar().showMessage('連番画像の書き出しに失敗しました', 10000)
+        elif n < 0:
+            self.statusBar().showMessage('連番画像の書き出しを中止しました', 8000)
+        else:
+            self.statusBar().showMessage(f'{n} 枚の連番画像を書き出しました： {out_dir}', 15000)
+
+    # ------------------------------------------------------------------ timeline zoom
+    def zoom_to_range(self):
+        if self.info is None:
+            return
+        if self.rin is not None and self.rout is not None and self.rout > self.rin:
+            self.timeline.fit(self.rin, self.rout)
+        elif self.cur_cut >= 0 and self.cuts:
+            self.timeline.fit(*self.cut_range(self.cur_cut))
+        else:
+            self.timeline.zoom(8)
+
+    def on_view_changed(self):
+        z = self.timeline.zoom_factor()
+        self.lbl_zoom.setText('' if z < 1.01 else (f'×{z:.1f}' if z < 10 else f'×{z:.0f}'))
 
     # ------------------------------------------------------------------ range
     def set_in(self):
